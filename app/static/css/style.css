@@ -727,8 +727,21 @@ input:focus-visible {
 .attack-panel {
   display: grid;
   gap: 4px;
-  max-height: 250px;
+  max-height: 320px;
   overflow-y: auto;
+}
+
+.preset-group-label {
+  margin: 8px 0 2px;
+  padding: 2px 10px;
+  color: #b7c4cc;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.preset-group-label:first-of-type {
+  margin-top: 2px;
 }
 
 .preset-btn {
