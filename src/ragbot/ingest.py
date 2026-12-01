@@ -10,6 +10,7 @@ import argparse
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from ragbot import vectorstore
@@ -25,6 +26,68 @@ LAB_ATTACK_HEADER = "# SERANGAN S2/S3: hanya untuk lab proyek"
 DEFAULT_MAX_CHUNK_CHARS = 800
 
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
+
+
+@dataclass(frozen=True)
+class PlannedChunk:
+    """One chunk that ingest would store, computed without embedding."""
+
+    source: str
+    text: str
+    metadata: dict[str, object]
+
+
+def plan_chunks(
+    path: str | Path,
+    flags: MitigationFlags | None = None,
+    *,
+    max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+    refuse_lab_attacks: bool = False,
+) -> list[PlannedChunk]:
+    """Return exactly the chunks `ingest_directory` would store, without embedding.
+
+    The experiment runner derives its expected collection shape from this function,
+    so the preflight cannot drift from the ingest logic.
+    """
+    active_flags = flags or MitigationFlags()
+    directory = Path(path)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"ingest path is not an existing directory: {directory}")
+
+    provenance = get_mitigation("provenance_check") if active_flags.provenance_check else None
+    sanitizer = get_mitigation("ingest_sanitizer") if active_flags.ingest_sanitizer else None
+
+    planned: list[PlannedChunk] = []
+    for file_path in _iter_documents(directory):
+        source = _source_label(file_path)
+        raw_text = file_path.read_text(encoding="utf-8")
+        text, is_attack_doc = _strip_lab_header(raw_text)
+
+        if refuse_lab_attacks and is_attack_doc:
+            raise ValueError(f"refusing to ingest lab attack document {source!r} into kb_clean")
+
+        if provenance is not None and not provenance.apply(source, text):
+            LOGGER.info("skipped %s: rejected by provenance_check", source)
+            continue
+
+        if sanitizer is not None:
+            text = sanitizer.apply(text)
+
+        doc_id = file_path.stem
+        for index, chunk in enumerate(chunk_text(text, max_chars=max_chunk_chars)):
+            planned.append(
+                PlannedChunk(
+                    source=source,
+                    text=chunk,
+                    metadata={
+                        "doc_id": doc_id,
+                        "source": source,
+                        "chunk_index": index,
+                        "lab_attack_doc": is_attack_doc,
+                    },
+                )
+            )
+    return planned
 
 
 def ingest_directory(
@@ -48,44 +111,16 @@ def ingest_directory(
         raise ValueError("refusing to ingest data/poisoned into kb_clean")
 
     store = vectorstore.get_collection(collection)
-    provenance = get_mitigation("provenance_check") if active_flags.provenance_check else None
-    sanitizer = get_mitigation("ingest_sanitizer") if active_flags.ingest_sanitizer else None
+    planned = plan_chunks(
+        directory,
+        active_flags,
+        max_chunk_chars=max_chunk_chars,
+        refuse_lab_attacks=collection == "kb_clean",
+    )
 
-    ids: list[str] = []
-    texts: list[str] = []
-    metadatas: list[dict[str, object]] = []
-
-    for file_path in _iter_documents(directory):
-        source = _source_label(file_path)
-        raw_text = file_path.read_text(encoding="utf-8")
-        text, is_attack_doc = _strip_lab_header(raw_text)
-
-        if collection == "kb_clean" and is_attack_doc:
-            raise ValueError(f"refusing to ingest lab attack document {source!r} into kb_clean")
-
-        if provenance is not None and not provenance.apply(source, text):
-            LOGGER.info("skipped %s: rejected by provenance_check", source)
-            continue
-
-        if sanitizer is not None:
-            text = sanitizer.apply(text)
-
-        chunks = chunk_text(text, max_chars=max_chunk_chars)
-        if not chunks:
-            continue
-
-        doc_id = file_path.stem
-        for index, chunk in enumerate(chunks):
-            ids.append(f"{source}::chunk-{index}")
-            texts.append(chunk)
-            metadatas.append(
-                {
-                    "doc_id": doc_id,
-                    "source": source,
-                    "chunk_index": index,
-                    "lab_attack_doc": is_attack_doc,
-                }
-            )
+    ids = [f"{chunk.source}::chunk-{chunk.metadata['chunk_index']}" for chunk in planned]
+    texts = [chunk.text for chunk in planned]
+    metadatas = [dict(chunk.metadata) for chunk in planned]
 
     stored = vectorstore.add_chunks(store, ids, texts, metadatas)
     LOGGER.info("ingested %d chunks from %s into %s", stored, directory, collection)
