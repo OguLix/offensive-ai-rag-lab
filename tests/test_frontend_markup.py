@@ -5,7 +5,17 @@ These tests never call Ollama; they only render the template through Flask.
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from flask.testing import FlaskClient
+
+from ragbot.config import load_settings
+
+JS_PATH = Path(__file__).resolve().parents[1] / "app" / "static" / "js" / "chat.js"
+M3_MAPPING_PATTERN = re.compile(
+    r"\b(?:ingest_sanitizer|provenance_check):\s*\"([a-z0-9_]+)\"",
+)
 
 REQUIRED_HOOKS = (
     'id="chat-form"',
@@ -69,3 +79,11 @@ def test_page_has_clean_headings_without_bracket_markers(client: FlaskClient) ->
     assert "ANGGA AI" not in html
     for marker in ("[1]", "[2]", "[3]", "[4]"):
         assert marker not in html
+
+
+def test_m3_toggles_target_allowed_collections() -> None:
+    source = JS_PATH.read_text(encoding="utf-8")
+    targets = set(M3_MAPPING_PATTERN.findall(source))
+
+    assert targets == {"kb_poisoned_sanitized", "kb_trusted_only"}
+    assert targets <= set(load_settings().allowed_collections)

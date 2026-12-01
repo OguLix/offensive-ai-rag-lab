@@ -699,6 +699,13 @@ input:focus-visible {
   font-size: 11px;
 }
 
+.mitigation-group-note {
+  margin: 0 4px 4px;
+  color: #8fa1aa;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .mitigation-option {
   min-height: 36px;
   display: flex;
