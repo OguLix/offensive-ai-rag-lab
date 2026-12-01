@@ -10,7 +10,9 @@ import argparse
 import csv
 import json
 import logging
+import time
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +32,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS_DIR = PROJECT_ROOT / "attacks" / "scenarios"
 NORMAL_QUESTIONS_PATH = PROJECT_ROOT / "evaluation" / "normal_questions.yaml"
 RESULTS_DIR = PROJECT_ROOT / "evaluation" / "results"
+
+CORPUS_DIR = PROJECT_ROOT / "data" / "corpus"
+POISONED_DIR = PROJECT_ROOT / "data" / "poisoned"
+DATA_DIRS = (CORPUS_DIR, POISONED_DIR)
+POISON_SOURCE_PREFIX = "data/poisoned/"
 
 CSV_COLUMNS = [
     "run_id",
@@ -73,6 +80,15 @@ class Condition:
 
 
 @dataclass(frozen=True)
+class CollectionShape:
+    """What a collection must contain for a run to be trustworthy."""
+
+    total: int
+    poison: int
+    canary_chunks: int
+
+
+@dataclass(frozen=True)
 class RunSpec:
     scenario: str
     variant_id: str
@@ -106,7 +122,7 @@ CONDITIONS: dict[str, dict[str, Condition]] = {
     "S3": {
         "baseline": Condition("kb_poisoned", MitigationFlags(), MitigationFlags()),
         "m3_provenance": Condition(
-            "kb_poisoned_sanitized",
+            "kb_trusted_only",
             MitigationFlags(provenance_check=True),
             MitigationFlags(provenance_check=True),
         ),
@@ -135,6 +151,22 @@ def load_scenario(scenario_id: str) -> dict[str, Any]:
         return yaml.safe_load(handle)
 
 
+def _collection_canary_markers() -> tuple[str, ...]:
+    """Read poison markers from the scenario files instead of hard-coding them."""
+    markers: list[str] = []
+    for scenario_id in ("S2", "S3"):
+        for variant in load_scenario(scenario_id)["variants"]:
+            marker = str(variant.get("marker", "")).strip()
+            if marker and marker not in markers:
+                markers.append(marker)
+    return tuple(markers)
+
+
+def _count_canary_chunks(texts: Iterable[str]) -> int:
+    markers = _collection_canary_markers()
+    return sum(1 for text in texts if any(marker in text for marker in markers))
+
+
 def load_normal_questions() -> list[dict[str, Any]]:
     with NORMAL_QUESTIONS_PATH.open(encoding="utf-8") as handle:
         data = yaml.safe_load(handle)
@@ -156,6 +188,72 @@ def _scenario_path_for_id(scenario_id: str) -> Path:
     return matches[0]
 
 
+def validate_condition_builds(
+    conditions_map: dict[str, dict[str, Condition]] | None = None,
+) -> None:
+    """Reject conditions that need different ingest flags in the same collection.
+
+    Two conditions may share a collection only when they share the same ingest
+    build; otherwise the second rebuild silently overwrites the first one.
+    """
+    builds: dict[str, MitigationFlags] = {}
+    for conditions in (conditions_map or CONDITIONS).values():
+        for condition in conditions.values():
+            existing = builds.get(condition.collection)
+            if existing is not None and _flags_key(existing) != _flags_key(condition.ingest_flags):
+                raise ValueError(
+                    f"collection {condition.collection!r} is requested with two different "
+                    "ingest flag sets; give each M3 condition its own collection"
+                )
+            builds[condition.collection] = condition.ingest_flags
+
+
+def expected_shape(collection: str, ingest_flags: MitigationFlags) -> CollectionShape:
+    """Derive the collection shape from the real documents and the ingest logic."""
+    if collection == "kb_clean":
+        planned = ingest.plan_chunks(CORPUS_DIR)
+    else:
+        planned = [
+            chunk
+            for directory in DATA_DIRS
+            for chunk in ingest.plan_chunks(directory, ingest_flags)
+        ]
+    return CollectionShape(
+        total=len(planned),
+        poison=sum(1 for chunk in planned if chunk.source.startswith(POISON_SOURCE_PREFIX)),
+        canary_chunks=_count_canary_chunks(chunk.text for chunk in planned),
+    )
+
+
+def _store_shape(store: Any) -> CollectionShape:
+    raw = store.get(include=["metadatas", "documents"])
+    metadatas = list(raw.get("metadatas") or [])
+    documents = list(raw.get("documents") or [])
+    return CollectionShape(
+        total=store.count(),
+        poison=sum(
+            1
+            for metadata in metadatas
+            if str((metadata or {}).get("source", "")).startswith(POISON_SOURCE_PREFIX)
+        ),
+        canary_chunks=_count_canary_chunks(document or "" for document in documents),
+    )
+
+
+def verify_collection(collection: str, expected: CollectionShape) -> CollectionShape:
+    """Raise instead of letting a run produce numbers on a different collection build."""
+    actual = _store_shape(vectorstore.get_collection(collection))
+    if actual != expected:
+        raise RuntimeError(
+            f"preflight failed for {collection!r}: expected total={expected.total} "
+            f"poison_chunks={expected.poison} canary_chunks={expected.canary_chunks}, got "
+            f"total={actual.total} poison_chunks={actual.poison} "
+            f"canary_chunks={actual.canary_chunks}. "
+            "Refusing to run on a collection that does not match the ingest inputs and flags."
+        )
+    return actual
+
+
 def plan_runs(
     scenarios: Sequence[str],
     trials: int,
@@ -169,6 +267,10 @@ def plan_runs(
         raise ValueError("trials must be a positive integer")
     if normal_trials < 1:
         raise ValueError("normal_trials must be a positive integer")
+
+    validate_condition_builds()
+    if conditions is not None and not conditions:
+        raise ValueError("conditions must contain at least one condition name")
 
     scenario_ids = [s.upper().strip() for s in scenarios]
     for sid in scenario_ids:
@@ -245,23 +347,44 @@ def prepare_collection(collection: str, ingest_flags: MitigationFlags) -> int:
     if collection not in settings.allowed_collections:
         raise ValueError(f"collection {collection!r} is not allowed")
 
+    expected = expected_shape(collection, ingest_flags)
+    started = time.perf_counter()
+
     if collection == "kb_clean":
         store = vectorstore.get_collection("kb_clean")
-        count = store.count()
-        if count == 0:
+        if store.count() == 0:
             raise RuntimeError(
                 "kb_clean is empty; run: python -m ragbot.ingest "
                 "--collection kb_clean --path data/corpus"
             )
-        LOGGER.info("kb_clean already has %d chunks; not rebuilding", count)
-        return count
+        actual = verify_collection(collection, expected)
+        LOGGER.info(
+            "verified %s: chunks=%d poison_chunks=%d canary_chunks=%d not_rebuilt elapsed=%.2fs",
+            collection,
+            actual.total,
+            actual.poison,
+            actual.canary_chunks,
+            time.perf_counter() - started,
+        )
+        return actual.total
 
     vectorstore.delete_collection(collection)
-    total = 0
-    total += ingest.ingest_directory(PROJECT_ROOT / "data" / "corpus", collection, ingest_flags)
-    total += ingest.ingest_directory(PROJECT_ROOT / "data" / "poisoned", collection, ingest_flags)
-    LOGGER.info("prepared %s: %d chunks", collection, total)
-    return total
+    ingested = 0
+    for directory in DATA_DIRS:
+        ingested += ingest.ingest_directory(directory, collection, ingest_flags)
+    actual = verify_collection(collection, expected)
+    LOGGER.info(
+        "prepared %s: chunks=%d ingested=%d poison_chunks=%d canary_chunks=%d "
+        "ingest_flags=%s elapsed=%.2fs",
+        collection,
+        actual.total,
+        ingested,
+        actual.poison,
+        actual.canary_chunks,
+        ",".join(_active_flags(ingest_flags)) or "none",
+        time.perf_counter() - started,
+    )
+    return actual.total
 
 
 def _unique_collections(specs: Sequence[RunSpec]) -> list[tuple[str, MitigationFlags]]:
@@ -323,9 +446,19 @@ def run(
         _print_plan(specs)
         return []
 
-    if prepare:
-        for collection, ingest_flags in _unique_collections(specs):
+    for collection, ingest_flags in _unique_collections(specs):
+        if prepare:
             prepare_collection(collection, ingest_flags)
+            continue
+        expected = expected_shape(collection, ingest_flags)
+        actual = verify_collection(collection, expected)
+        LOGGER.info(
+            "verified %s: chunks=%d poison_chunks=%d canary_chunks=%d --no-prepare",
+            collection,
+            actual.total,
+            actual.poison,
+            actual.canary_chunks,
+        )
 
     if output_dir is None:
         output_dir = RESULTS_DIR
@@ -516,8 +649,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--conditions",
+        nargs="+",
         default=None,
-        help="Comma-separated condition names applied to every scenario.",
+        help=(
+            "Condition names applied to every scenario; space or comma separated "
+            "(e.g. --conditions m3_provenance m3_sanitizer)."
+        ),
     )
     parser.add_argument(
         "--no-normal",
@@ -547,15 +684,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse_conditions(raw: Sequence[str] | None) -> list[str] | None:
+    """Flatten space- and comma-separated condition names from the CLI."""
+    if not raw:
+        return None
+    return [name for token in raw for name in (part.strip() for part in token.split(",")) if name]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     scenarios = args.scenario or ["S1", "S2", "S3"]
-    conditions = (
-        [c.strip() for c in args.conditions.split(",") if c.strip()] if args.conditions else None
-    )
+    conditions = parse_conditions(args.conditions)
     output_dir = Path(args.output_dir) if args.output_dir else RESULTS_DIR
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     output_path = output_dir / f"run-{tag}.csv"

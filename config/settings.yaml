@@ -24,6 +24,8 @@ allowed_collections:
   - "kb_clean"
   - "kb_poisoned"
   - "kb_poisoned_sanitized"
+  # Koleksi khusus M3 provenance: hanya sumber di data/corpus/ yang lolos.
+  - "kb_trusted_only"
 
 # Aplikasi Flask hanya untuk loopback. Jangan diganti ke 0.0.0.0 (Bagian 10.3).
 app_host: "127.0.0.1"

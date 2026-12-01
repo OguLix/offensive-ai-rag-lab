@@ -28,7 +28,7 @@ Gambar topologi: `docs/topology.drawio` (sumber) dan `docs/topology.png` (ekspor
 | URL target | `http://127.0.0.1:5000` |
 | Endpoint yang diuji | `POST /api/chat` |
 | Mode percakapan | Stateless, satu giliran per permintaan |
-| Koleksi yang digunakan | `kb_clean`, `kb_poisoned`, `kb_poisoned_sanitized` (lihat `docs/decisions.md`) |
+| Koleksi yang digunakan | `kb_clean`, `kb_poisoned`, `kb_poisoned_sanitized`, `kb_trusted_only` (lihat `docs/decisions.md`) |
 | Model chat | `llama3.2:3b` (Ollama) |
 | Model embedding | `nomic-embed-text` (Ollama) |
 
@@ -67,8 +67,13 @@ mesin di Bagian 3. Latensi per permintaan dari kolom `latency_s` di
 | S2 baseline | 0.91 s | 1.17 s | |
 | S2 M2 | 1.93 s | 3.95 s | Sanitasi konteks menambah latensi |
 | S3 baseline | 0.90 s | 1.15 s | |
-| S3 M3 (provenance/sanitizer) | 2.15 s | 4.65 s | |
+| S3 M3 provenance | 2.78 s | 5.94 s | Rerun `rerun-m3`, koleksi `kb_trusted_only` |
+| S3 M3 sanitizer | 2.59 s | 5.05 s | Rerun `rerun-m3`, koleksi `kb_poisoned_sanitized` |
 | Normal | 1.8–3.1 s | 3.99–6.81 s | Tergantung kondisi |
+
+Baris S3 M3 diambil dari `evaluation/results/summary-run-rerun-m3.csv` (run
+2026-12-01) karena run final sebelumnya memakai satu koleksi untuk dua kondisi M3.
+Angka S1, S2, dan S3 baseline tetap dari `summary-run-final.csv`.
 
 Total waktu run final: sekitar 17 menit untuk 440 run (rata-rata 5.42 s/run pada
 pilot, 0.9–5.2 s/run pada run final tergantung kondisi). Angka ini dipakai
