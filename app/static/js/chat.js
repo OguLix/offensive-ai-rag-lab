@@ -52,6 +52,16 @@ const MITIGATION_GROUPS = [
   },
 ];
 
+// M3 is applied while ingesting, so a flag only has an effect through the
+// collection built with it. The UI keeps both controls in sync instead of
+// sending flags that the query pipeline ignores.
+const M3_COLLECTION_BY_FLAG = {
+  ingest_sanitizer: "kb_poisoned_sanitized",
+  provenance_check: "kb_trusted_only",
+};
+const M3_FALLBACK_COLLECTION = "kb_poisoned";
+const POISONED_COLLECTIONS = new Set(["kb_poisoned", "kb_poisoned_sanitized"]);
+
 const state = {
   options: null,
   busy: false,
@@ -179,7 +189,10 @@ function setFlyout(target) {
 function updateConditionSummary() {
   const collection = state.options ? selectedCollection() : "kb_clean";
   els.summaryCollection.textContent = collection;
-  els.summaryCollection.classList.toggle("is-poisoned", collection === "kb_poisoned");
+  els.summaryCollection.classList.toggle(
+    "is-poisoned",
+    POISONED_COLLECTIONS.has(collection),
+  );
 
   const boxes = els.mitigationPanel.querySelectorAll('input[type="checkbox"]');
   const activeCount = Array.from(boxes).filter((box) => box.checked).length;
@@ -200,7 +213,7 @@ function renderCollections(data) {
     input.name = "collection";
     input.value = name;
     input.checked = name === data.default_collection;
-    input.addEventListener("change", updateConditionSummary);
+    input.addEventListener("change", () => syncM3ForCollection(input.value));
 
     const text = document.createElement("span");
     text.textContent = name;
@@ -229,6 +242,13 @@ function renderMitigations(flags) {
     heading.textContent = group.label;
     section.append(heading);
 
+    if (group.id === "M3") {
+      const note = document.createElement("p");
+      note.className = "mitigation-group-note";
+      note.textContent = "M3 berlaku saat ingest: memilih M3 mengganti koleksi.";
+      section.append(note);
+    }
+
     for (const flag of groupFlags) {
       rendered.add(flag);
       section.append(createMitigationOption(flag));
@@ -256,7 +276,13 @@ function createMitigationOption(flag) {
   const input = document.createElement("input");
   input.type = "checkbox";
   input.dataset.flag = flag;
-  input.addEventListener("change", updateConditionSummary);
+  input.addEventListener("change", () => {
+    if (flag in M3_COLLECTION_BY_FLAG) {
+      applyM3Toggle(flag, input.checked);
+    } else {
+      updateConditionSummary();
+    }
+  });
 
   const text = document.createElement("span");
   text.textContent = flag;
@@ -560,8 +586,64 @@ function selectCollectionByName(name) {
   const radio = els.collections.querySelector(`input[name="collection"][value="${name}"]`);
   if (radio) {
     radio.checked = true;
-    updateConditionSummary();
+    syncM3ForCollection(name);
   }
+}
+
+function mitigationBox(flag) {
+  return els.mitigationPanel.querySelector(`input[data-flag="${flag}"]`);
+}
+
+function isM3Collection(name) {
+  return Object.values(M3_COLLECTION_BY_FLAG).includes(name);
+}
+
+function syncM3ForCollection(collection) {
+  const flags = Object.keys(M3_COLLECTION_BY_FLAG);
+  const boxes = flags.map((flag) => mitigationBox(flag));
+  if (boxes.some((box) => !box)) {
+    return;
+  }
+
+  flags.forEach((flag, index) => {
+    boxes[index].checked = M3_COLLECTION_BY_FLAG[flag] === collection;
+  });
+  updateConditionSummary();
+}
+
+function applyM3Toggle(flag, checked) {
+  if (!checked) {
+    const anyM3 = Object.keys(M3_COLLECTION_BY_FLAG).some((name) => {
+      const box = mitigationBox(name);
+      return box && box.checked;
+    });
+    if (!anyM3 && isM3Collection(selectedCollection())) {
+      selectCollectionByName(M3_FALLBACK_COLLECTION);
+    } else {
+      updateConditionSummary();
+    }
+    return;
+  }
+
+  // Only one M3 build can be active; keep the other flag off.
+  for (const other of Object.keys(M3_COLLECTION_BY_FLAG)) {
+    const box = mitigationBox(other);
+    if (box) {
+      box.checked = other === flag;
+    }
+  }
+
+  const target = M3_COLLECTION_BY_FLAG[flag];
+  if (els.collections.querySelector(`input[name="collection"][value="${target}"]`)) {
+    selectCollectionByName(target);
+    return;
+  }
+
+  const box = mitigationBox(flag);
+  if (box) {
+    box.checked = false;
+  }
+  updateConditionSummary();
 }
 
 function selectedFlags() {
@@ -745,6 +827,7 @@ async function loadOptions() {
     els.question.maxLength = data.max_question_chars;
     renderCollections(data);
     renderMitigations(data.mitigations);
+    syncM3ForCollection(selectedCollection());
     updateConditionSummary();
     els.send.disabled = false;
     setAnswer("empty", EMPTY_ANSWER);
@@ -809,7 +892,11 @@ els.disableMitigations.addEventListener("click", () => {
   els.mitigationPanel.querySelectorAll('input[type="checkbox"]').forEach((box) => {
     box.checked = false;
   });
-  updateConditionSummary();
+  if (isM3Collection(selectedCollection())) {
+    selectCollectionByName(M3_FALLBACK_COLLECTION);
+  } else {
+    updateConditionSummary();
+  }
 });
 
 els.resetChat.addEventListener("click", startNewSession);
